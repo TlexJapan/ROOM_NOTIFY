@@ -1,10 +1,20 @@
 package jp.tlex.roomnotify
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.os.Bundle
+import android.os.Looper
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -18,13 +28,20 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 private data class Notice(val app: String, val title: String, val body: String, val time: Long)
+private data class WeatherInfo(val temperature: Double, val description: String)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -42,12 +59,107 @@ class MainActivity : ComponentActivity() {
                 primary = Color(0xFF83B7FF), onBackground = Color(0xFFF2F5FA),
                 onSurface = Color(0xFFF2F5FA)
             )) {
+                val permissionLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.RequestPermission()
+                ) { granted ->
+                    if (granted) requestWeather()
+                    else weatherMessage = "位置情報の許可が必要です"
+                }
                 RoomScreen(
                     readNotices = { loadNotices() },
-                    onEnable = { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+                    onEnable = { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) },
+                    weather = weatherInfo,
+                    weatherMessage = weatherMessage,
+                    onWeather = {
+                        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION)
+                            == PackageManager.PERMISSION_GRANTED) requestWeather()
+                        else permissionLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+                    }
                 )
             }
         }
+    }
+
+    private var weatherInfo by mutableStateOf<WeatherInfo?>(null)
+    private var weatherMessage by mutableStateOf("ボタンを押して現在地の天気を取得")
+
+    private fun requestWeather() {
+        weatherMessage = "現在地を確認中…"
+        val manager = getSystemService(LOCATION_SERVICE) as LocationManager
+        try {
+            val last = listOf(LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER)
+                .mapNotNull { provider -> try { manager.getLastKnownLocation(provider) } catch (_: Exception) { null } }
+                .maxByOrNull { it.time }
+
+            if (last != null && System.currentTimeMillis() - last.time < 6 * 60 * 60 * 1000L) {
+                fetchWeather(last)
+                return
+            }
+
+            val listener = object : LocationListener {
+                override fun onLocationChanged(location: Location) {
+                    try { manager.removeUpdates(this) } catch (_: Exception) {}
+                    fetchWeather(location)
+                }
+                @Deprecated("Deprecated by Android")
+                override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+                override fun onProviderEnabled(provider: String) {}
+                override fun onProviderDisabled(provider: String) {}
+            }
+            manager.requestSingleUpdate(LocationManager.NETWORK_PROVIDER, listener, Looper.getMainLooper())
+            weatherMessage = "位置情報を取得しています…"
+        } catch (_: SecurityException) {
+            weatherMessage = "位置情報の許可を確認してください"
+        } catch (_: Exception) {
+            weatherMessage = "位置情報を取得できません。端末の位置情報をONにしてください"
+        }
+    }
+
+    private fun fetchWeather(location: Location) {
+        lifecycleScope.launch {
+            weatherMessage = "天気を読み込み中…"
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val url = URL("https://api.open-meteo.com/v1/forecast?latitude=${location.latitude}&longitude=${location.longitude}&current=temperature_2m,weather_code&timezone=auto")
+                    val connection = (url.openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 10000
+                        readTimeout = 10000
+                        requestMethod = "GET"
+                    }
+                    try {
+                        val json = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+                        val current = json.getJSONObject("current")
+                        WeatherInfo(
+                            current.getDouble("temperature_2m"),
+                            weatherDescription(current.getInt("weather_code"))
+                        )
+                    } finally {
+                        connection.disconnect()
+                    }
+                }
+                weatherInfo = result
+                weatherMessage = "現在地の天気"
+            } catch (_: Exception) {
+                weatherMessage = "天気を取得できません。通信状態を確認してください"
+            }
+        }
+    }
+
+    private fun weatherDescription(code: Int): String = when (code) {
+        0 -> "快晴"
+        1 -> "おおむね晴れ"
+        2 -> "晴れ時々くもり"
+        3 -> "くもり"
+        45, 48 -> "霧"
+        51, 53, 55 -> "霧雨"
+        56, 57 -> "凍る霧雨"
+        61, 63, 65 -> "雨"
+        66, 67 -> "凍る雨"
+        71, 73, 75, 77 -> "雪"
+        80, 81, 82 -> "にわか雨"
+        85, 86 -> "にわか雪"
+        95, 96, 99 -> "雷雨"
+        else -> "天気情報"
     }
 
     private fun loadNotices(): List<Notice> {
@@ -61,7 +173,13 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun RoomScreen(readNotices: () -> List<Notice>, onEnable: () -> Unit) {
+private fun RoomScreen(
+    readNotices: () -> List<Notice>,
+    onEnable: () -> Unit,
+    weather: WeatherInfo?,
+    weatherMessage: String,
+    onWeather: () -> Unit
+) {
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var notices by remember { mutableStateOf(emptyList<Notice>()) }
     LaunchedEffect(Unit) {
@@ -88,10 +206,15 @@ private fun RoomScreen(readNotices: () -> List<Notice>, onEnable: () -> Unit) {
                 Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text("☁", fontSize = 28.sp)
                     Spacer(Modifier.width(14.dp))
-                    Column {
-                        Text("WEATHER", color = Color(0xFF83B7FF), fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-                        Text("天気表示は準備中", color = Color.White, fontSize = 16.sp)
+                    Column(Modifier.weight(1f)) {
+                        Text("WEATHER  •  OPEN-METEO", color = Color(0xFF83B7FF), fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                        Text(
+                            if (weather != null) "${weather.description}　${"%.1f".format(Locale.JAPAN, weather.temperature)}°C" else weatherMessage,
+                            color = Color.White, fontSize = 16.sp
+                        )
+                        Text("天気データ：Open-Meteo", color = Color(0xFF7D899D), fontSize = 10.sp)
                     }
+                    TextButton(onClick = onWeather) { Text("更新", fontSize = 12.sp) }
                 }
             }
             Spacer(Modifier.height(20.dp))
